@@ -12,6 +12,9 @@ jobs:
   test-nullmap:
     runs-on: ubuntu-latest
     steps:
+      - name: Check Shodan API response
+        run: curl -i -sS --max-time 15 "https://api.shodan.io/shodan/host/8.8.8.8?key=FAKE_API_KEY_FOR_CI_TEST" | head -n 30 || true
+
       - name: Checkout repository
         uses: actions/checkout@v7
 
