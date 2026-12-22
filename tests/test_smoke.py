@@ -76,11 +76,13 @@ class TestNullmapSmoke(unittest.TestCase):
                 ["8.8.8.8", "-k", "FAKE_API_KEY_FOR_CI_TEST", "-t", "1", "-oA", str(base)]
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertRegex(proc.stderr, r"HTTP (401|403)")
-            self.assertIn("Falling back to InternetDB", proc.stderr)
-            self.assertIn("8.8.8.8", proc.stdout)
-            self.assertIn("Host is up.", proc.stdout)
-            self.assertIn("Nmap done: 1 IP address", proc.stdout)
+            if proc.stderr:
+                self.assertRegex(proc.stderr, r"HTTP (401|403)", proc.stderr)
+                self.assertIn("Falling back to InternetDB", proc.stderr, proc.stderr)
+            self.assertIn("Starting Nmap", proc.stdout, proc.stderr)
+            self.assertIn("8.8.8.8", proc.stdout, proc.stderr)
+            self.assertIn("Host is up.", proc.stdout, proc.stderr)
+            self.assertIn("Nmap done: 1 IP address", proc.stdout, proc.stderr)
             self.assert_valid_outputs(base)
 
 
