@@ -407,6 +407,11 @@ def collect_results(
                 use_internetdb_fallback = True
                 remaining_ips = remaining_ips[idx:]
                 break
+            elif status != 200:
+                print(
+                    f"Warning: Shodan host API returned HTTP {status} for {ip}.",
+                    file=sys.stderr,
+                )
             if host_info:
                 results[ip] = host_info
             if idx < len(remaining_ips) - 1:
