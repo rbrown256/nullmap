@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-shomap.py - Passive Nmap-style port monitor powered by Shodan and InternetDB.
+nullmap.py - Passive Nmap-style port monitor powered by Shodan and InternetDB.
 
 Outputs Nmap-formatted results to stdout and writes .nmap, .xml, and .gnmap files.
+Supports CIDR blocks, start-end IP ranges, Nmap octet ranges, and IP-only modes.
 """
 
 import argparse
 import concurrent.futures
 import datetime
 import ipaddress
+import itertools
 import json
 import os
 import re
@@ -25,6 +27,7 @@ NMAP_SIM_VERSION = "7.94"
 INTERNETDB_URL = "https://internetdb.shodan.io/{ip}"
 SHODAN_HOST_URL = "https://api.shodan.io/shodan/host/{ip}"
 SHODAN_SEARCH_URL = "https://api.shodan.io/shodan/host/search"
+OCTET_SPEC_RE = re.compile(r"^[0-9,-]+$")
 
 
 def clean_xml_str(text: str) -> str:
@@ -51,7 +54,7 @@ def lookup_service(port: int, proto: str = "tcp") -> str:
 
 def http_get_json(url: str, timeout: int = 15, retries: int = 3) -> Tuple[int, Optional[dict]]:
     """Perform a GET request and return (status_code, parsed_json_or_none)."""
-    headers = {"User-Agent": "shomap/1.0 (passive-monitor)"}
+    headers = {"User-Agent": "nullmap/1.1 (passive-monitor)"}
     for attempt in range(retries):
         req = urllib.request.Request(url, headers=headers)
         try:
@@ -59,8 +62,8 @@ def http_get_json(url: str, timeout: int = 15, retries: int = 3) -> Tuple[int, O
                 body = resp.read().decode("utf-8", errors="replace")
                 return resp.status, json.loads(body)
         except urllib.error.HTTPError as err:
-            if err.code == 404:
-                return 404, None
+            if err.code in (404, 422):
+                return err.code, None
             if err.code == 429 and attempt < retries - 1:
                 time.sleep(1.5 * (attempt + 1))
                 continue
@@ -77,48 +80,146 @@ def http_get_json(url: str, timeout: int = 15, retries: int = 3) -> Tuple[int, O
     return 0, None
 
 
+def expand_start_end_range(spec: str) -> Optional[List[str]]:
+    """Expand a full start-end IP range such as 8.8.8.1-8.8.8.50."""
+    if spec.count("-") != 1:
+        return None
+    start_str, end_str = spec.split("-", 1)
+    try:
+        start_ip = ipaddress.ip_address(start_str.strip())
+        end_ip = ipaddress.ip_address(end_str.strip())
+    except ValueError:
+        return None
+
+    if start_ip.version != end_ip.version or int(start_ip) > int(end_ip):
+        return None
+
+    return [
+        str(ipaddress.ip_address(ip_int))
+        for ip_int in range(int(start_ip), int(end_ip) + 1)
+    ]
+
+
+def expand_octet_range(spec: str) -> Optional[List[str]]:
+    """
+    Expand Nmap-style IPv4 octet ranges such as:
+      - 8.8.8.1-50
+      - 192.168.1-3.1-254
+      - 8.8.8.1,4,8-12
+      - 8.8.8.-
+    """
+    parts = spec.split(".")
+    if len(parts) != 4:
+        return None
+    if not any("-" in p or "," in p for p in parts):
+        return None
+
+    octet_values: List[List[int]] = []
+    for part in parts:
+        if not part or not OCTET_SPEC_RE.match(part):
+            return None
+
+        vals: List[int] = []
+        seen_vals = set()
+        for token in part.split(","):
+            if not token:
+                return None
+            if "-" in token:
+                bounds = token.split("-")
+                if len(bounds) != 2:
+                    return None
+                lo_str, hi_str = bounds
+                lo = int(lo_str) if lo_str else 0
+                hi = int(hi_str) if hi_str else 255
+                if lo < 0 or hi > 255 or lo > hi:
+                    return None
+                for n in range(lo, hi + 1):
+                    if n not in seen_vals:
+                        seen_vals.add(n)
+                        vals.append(n)
+            else:
+                n = int(token)
+                if n < 0 or n > 255:
+                    return None
+                if n not in seen_vals:
+                    seen_vals.add(n)
+                    vals.append(n)
+
+        if not vals:
+            return None
+        octet_values.append(vals)
+
+    return [
+        f"{a}.{b}.{c}.{d}"
+        for a, b, c, d in itertools.product(*octet_values)
+    ]
+
+
 def parse_targets(raw_targets: List[str]) -> Tuple[List[str], List[str]]:
     """
     Parse CLI targets into:
-      - individual_ips: deduplicated list of IPv4/IPv6 addresses
-      - cidrs: list of CIDR strings (for efficient Shodan search queries)
+      - ordered_ips: deduplicated list of individual IPv4/IPv6 addresses
+      - cidrs: list of explicit CIDR strings (for efficient Shodan search queries)
     """
     seen_ips = set()
     ordered_ips: List[str] = []
     cidrs: List[str] = []
+
+    def add_ip(ip_str: str) -> None:
+        if ip_str not in seen_ips:
+            seen_ips.add(ip_str)
+            ordered_ips.append(ip_str)
 
     for item in raw_targets:
         item = item.strip()
         if not item or item.startswith("#"):
             continue
 
-        # Handle CIDR or single IP
-        try:
-            if "/" in item:
+        # 1. Full start-end IP range (e.g. 8.8.8.1-8.8.8.50)
+        range_ips = expand_start_end_range(item)
+        if range_ips is not None:
+            for ip_str in range_ips:
+                add_ip(ip_str)
+            continue
+
+        # 2. CIDR notation (IP/prefix or hostname/prefix)
+        if "/" in item:
+            net = None
+            try:
                 net = ipaddress.ip_network(item, strict=False)
+            except ValueError:
+                host_part, _, prefix_part = item.partition("/")
+                try:
+                    resolved = socket.gethostbyname(host_part)
+                    net = ipaddress.ip_network(f"{resolved}/{prefix_part}", strict=False)
+                except (socket.gaierror, ValueError):
+                    net = None
+
+            if net is not None:
                 cidrs.append(str(net))
                 for ip in net:
-                    ip_str = str(ip)
-                    if ip_str not in seen_ips:
-                        seen_ips.add(ip_str)
-                        ordered_ips.append(ip_str)
+                    add_ip(str(ip))
                 continue
-            else:
-                ip_obj = ipaddress.ip_address(item)
-                ip_str = str(ip_obj)
-                if ip_str not in seen_ips:
-                    seen_ips.add(ip_str)
-                    ordered_ips.append(ip_str)
-                continue
+
+        # 3. Nmap-style IPv4 octet range (e.g. 8.8.8.1-50, 8.8.8.1,4,8-12)
+        octet_ips = expand_octet_range(item)
+        if octet_ips is not None:
+            for ip_str in octet_ips:
+                add_ip(ip_str)
+            continue
+
+        # 4. Single IP address
+        try:
+            ip_obj = ipaddress.ip_address(item)
+            add_ip(str(ip_obj))
+            continue
         except ValueError:
             pass
 
-        # Handle hostname resolution
+        # 5. Hostname resolution
         try:
             resolved_ip = socket.gethostbyname(item)
-            if resolved_ip not in seen_ips:
-                seen_ips.add(resolved_ip)
-                ordered_ips.append(resolved_ip)
+            add_ip(resolved_ip)
         except socket.gaierror:
             print(f"Warning: Could not resolve target '{item}', skipping.", file=sys.stderr)
 
@@ -126,7 +227,10 @@ def parse_targets(raw_targets: List[str]) -> Tuple[List[str], List[str]]:
 
 
 def query_internetdb(ip: str) -> Optional[dict]:
-    """Query Shodan InternetDB for a single IP."""
+    """Query Shodan InternetDB for a single IPv4 address."""
+    if ":" in ip:
+        return None
+
     status, data = http_get_json(INTERNETDB_URL.format(ip=ip))
     if status != 200 or not data:
         return None
@@ -316,6 +420,7 @@ def collect_results(
                     if res:
                         results[res["ip"]] = res
     else:
+        # No API key: check every split IP individually against InternetDB
         with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as executor:
             future_map = {executor.submit(query_internetdb, ip): ip for ip in ips}
             for future in concurrent.futures.as_completed(future_map):
@@ -527,6 +632,13 @@ def render_xml(
     return f'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE nmaprun>\n{xml_body}\n'
 
 
+def write_ip_list(path: str, ips: List[str]) -> None:
+    """Write a newline-delimited list of IP addresses to disk."""
+    with open(path, "w", encoding="utf-8") as fh:
+        if ips:
+            fh.write("\n".join(ips) + "\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Passive Nmap-style port monitor using Shodan API or InternetDB."
@@ -534,17 +646,38 @@ def main() -> None:
     parser.add_argument(
         "targets",
         nargs="*",
-        help="Target IPs, CIDRs (e.g. 8.8.8.0/24), or hostnames.",
+        help=(
+            "Target IPs, CIDRs (8.8.8.0/24), start-end ranges (8.8.8.1-8.8.8.50), "
+            "Nmap octet ranges (8.8.8.1-50), or hostnames."
+        ),
     )
     parser.add_argument(
         "-iL",
         dest="input_file",
-        help="Read targets from a file (one IP/CIDR/hostname per line).",
+        help="Read targets from a file (whitespace or newline separated).",
+    )
+    parser.add_argument(
+        "-sn",
+        dest="no_query",
+        action="store_true",
+        help="Expand targets and output IPs only without querying Shodan or InternetDB.",
     )
     parser.add_argument(
         "-oA",
         dest="output_base",
         help="Output filename prefix for .nmap, .xml, and .gnmap (defaults to timestamped name).",
+    )
+    parser.add_argument(
+        "-oI",
+        "--output-ips",
+        dest="output_ips",
+        help="Write IP addresses (one per line) to a file (expanded targets with -sn, live hosts otherwise).",
+    )
+    parser.add_argument(
+        "--ips-only",
+        dest="ips_only",
+        action="store_true",
+        help="Print only live IP addresses to stdout instead of full Nmap output (still writes scan files).",
     )
     parser.add_argument(
         "-k",
@@ -567,7 +700,10 @@ def main() -> None:
     if args.input_file:
         try:
             with open(args.input_file, "r", encoding="utf-8") as fh:
-                raw_targets.extend(fh.readlines())
+                for line in fh:
+                    cleaned = line.split("#", 1)[0].strip()
+                    if cleaned:
+                        raw_targets.extend(cleaned.split())
         except OSError as err:
             print(f"Error reading target file '{args.input_file}': {err}", file=sys.stderr)
             sys.exit(1)
@@ -581,12 +717,20 @@ def main() -> None:
         print("Error: No valid targets provided.", file=sys.stderr)
         sys.exit(1)
 
+    # -sn mode: output expanded IPs and exit without querying Shodan/InternetDB
+    if args.no_query:
+        sys.stdout.write("\n".join(ips) + "\n")
+        if args.output_ips:
+            write_ip_list(args.output_ips, ips)
+        return
+
     start_mono = time.monotonic()
     start_dt = datetime.datetime.now().astimezone()
     start_ts = int(start_dt.timestamp())
 
     results = collect_results(ips, cidrs, args.api_key, args.threads)
     sorted_hosts = sort_hosts(results)
+    live_ips = [host["ip"] for host in sorted_hosts]
 
     end_dt = datetime.datetime.now().astimezone()
     end_ts = int(end_dt.timestamp())
@@ -605,8 +749,11 @@ def main() -> None:
         sorted_hosts, len(ips), start_ts, end_ts, start_dt, end_dt, elapsed, cmd_args
     )
 
-    # Print standard Nmap output to stdout
-    sys.stdout.write(nmap_out)
+    if args.ips_only:
+        if live_ips:
+            sys.stdout.write("\n".join(live_ips) + "\n")
+    else:
+        sys.stdout.write(nmap_out)
 
     # Write .nmap, .xml, and .gnmap files
     base_name = args.output_base or f"shodan_scan_{start_dt.strftime('%Y%m%d_%H%M%S')}"
@@ -614,6 +761,9 @@ def main() -> None:
         path = f"{base_name}{ext}"
         with open(path, "w", encoding="utf-8") as fh:
             fh.write(content)
+
+    if args.output_ips:
+        write_ip_list(args.output_ips, live_ips)
 
 
 if __name__ == "__main__":
