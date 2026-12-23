@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""
-nullmap.py - Passive Nmap-style port monitor powered by Shodan and InternetDB.
+"""nullmap: passive Nmap-style port scanner powered by Shodan and InternetDB."""
 
-Outputs Nmap-formatted results to stdout and writes .nmap, .xml, and .gnmap files.
-Supports CIDR blocks, start-end IP ranges, Nmap octet ranges, and IP-only modes.
-"""
+from __future__ import annotations
 
 import argparse
 import concurrent.futures
@@ -14,6 +11,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import socket
 import sys
 import time
@@ -21,383 +19,366 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any
 
-NMAP_SIM_VERSION = "7.94"
+VERSION = "1.0.0"
+NMAP_COMPAT_VERSION = "7.95"
 INTERNETDB_URL = "https://internetdb.shodan.io/{ip}"
-SHODAN_HOST_URL = "https://api.shodan.io/shodan/host/{ip}"
-SHODAN_SEARCH_URL = "https://api.shodan.io/shodan/host/search"
-OCTET_SPEC_RE = re.compile(r"^[0-9,-]+$")
+SHODAN_HOST_URL = "https://api.shodan.io/shodan/host/{ip}?key={key}"
+OCTET_PART_RE = re.compile(r"^(\*|\d+(?:-\d+)?)(?:,(\*|\d+(?:-\d+)?))*$")
 
 
-def clean_xml_str(text: str) -> str:
-    """Strip control characters that are invalid in XML 1.0."""
-    if not text:
-        return ""
-    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(text))
-
-
-def clean_gnmap_str(text: str) -> str:
-    """Sanitise strings for grepable output by removing slashes and newlines."""
-    if not text:
-        return ""
-    return re.sub(r"[\r\n/]+", " ", str(text)).strip()
-
-
-def lookup_service(port: int, proto: str = "tcp") -> str:
-    """Resolve a standard service name for a port/protocol pair."""
-    try:
-        return socket.getservbyport(port, proto)
-    except OSError:
-        return "unknown"
-
-
-def http_get_json(url: str, timeout: int = 15, retries: int = 3) -> Tuple[int, Optional[dict]]:
-    """Perform a GET request and return (status_code, parsed_json_or_none)."""
-    headers = {"User-Agent": "nullmap/1.1 (passive-monitor)"}
-    for attempt in range(retries):
-        req = urllib.request.Request(url, headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
-                return resp.status, json.loads(body)
-        except urllib.error.HTTPError as err:
-            if err.code in (404, 422):
-                return err.code, None
-            if err.code == 429 and attempt < retries - 1:
-                time.sleep(1.5 * (attempt + 1))
-                continue
-            try:
-                err_body = err.read().decode("utf-8", errors="replace")
-                return err.code, json.loads(err_body)
-            except Exception:
-                return err.code, None
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
-            if attempt < retries - 1:
-                time.sleep(1.0 * (attempt + 1))
-                continue
-            return 0, None
-    return 0, None
-
-
-def expand_start_end_range(spec: str) -> Optional[List[str]]:
-    """Expand a full start-end IP range such as 8.8.8.1-8.8.8.50."""
-    if spec.count("-") != 1:
-        return None
-    start_str, end_str = spec.split("-", 1)
-    try:
-        start_ip = ipaddress.ip_address(start_str.strip())
-        end_ip = ipaddress.ip_address(end_str.strip())
-    except ValueError:
+def expand_octet_part(part: str) -> list[int] | None:
+    """Expand a single Nmap-style IPv4 octet specification into sorted integers."""
+    if not OCTET_PART_RE.match(part):
         return None
 
-    if start_ip.version != end_ip.version or int(start_ip) > int(end_ip):
-        return None
+    values: list[int] = []
+    seen: set[int] = set()
+    for token in part.split(","):
+        if token == "*":
+            rng = range(0, 256)
+        elif "-" in token:
+            start_s, end_s = token.split("-", 1)
+            start, end = int(start_s), int(end_s)
+            if not (0 <= start <= end <= 255):
+                return None
+            rng = range(start, end + 1)
+        else:
+            val = int(token)
+            if not (0 <= val <= 255):
+                return None
+            rng = (val,)
 
-    return [
-        str(ipaddress.ip_address(ip_int))
-        for ip_int in range(int(start_ip), int(end_ip) + 1)
-    ]
+        for num in rng:
+            if num not in seen:
+                seen.add(num)
+                values.append(num)
+
+    return values
 
 
-def expand_octet_range(spec: str) -> Optional[List[str]]:
-    """
-    Expand Nmap-style IPv4 octet ranges such as:
-      - 8.8.8.1-50
-      - 192.168.1-3.1-254
-      - 8.8.8.1,4,8-12
-      - 8.8.8.-
-    """
+def expand_nmap_range(spec: str) -> list[str] | None:
+    """Expand an Nmap-style IPv4 octet range (e.g. 8.8.8.8-9 or 10.0.1-2.1,5)."""
     parts = spec.split(".")
     if len(parts) != 4:
         return None
-    if not any("-" in p or "," in p for p in parts):
-        return None
 
-    octet_values: List[List[int]] = []
+    expanded_parts: list[list[int]] = []
     for part in parts:
-        if not part or not OCTET_SPEC_RE.match(part):
+        vals = expand_octet_part(part)
+        if vals is None:
             return None
-
-        vals: List[int] = []
-        seen_vals = set()
-        for token in part.split(","):
-            if not token:
-                return None
-            if "-" in token:
-                bounds = token.split("-")
-                if len(bounds) != 2:
-                    return None
-                lo_str, hi_str = bounds
-                lo = int(lo_str) if lo_str else 0
-                hi = int(hi_str) if hi_str else 255
-                if lo < 0 or hi > 255 or lo > hi:
-                    return None
-                for n in range(lo, hi + 1):
-                    if n not in seen_vals:
-                        seen_vals.add(n)
-                        vals.append(n)
-            else:
-                n = int(token)
-                if n < 0 or n > 255:
-                    return None
-                if n not in seen_vals:
-                    seen_vals.add(n)
-                    vals.append(n)
-
-        if not vals:
-            return None
-        octet_values.append(vals)
+        expanded_parts.append(vals)
 
     return [
         f"{a}.{b}.{c}.{d}"
-        for a, b, c, d in itertools.product(*octet_values)
+        for a, b, c, d in itertools.product(*expanded_parts)
     ]
 
 
-def parse_targets(raw_targets: List[str]) -> Tuple[List[str], List[str]]:
-    """
-    Parse CLI targets into:
-      - ordered_ips: deduplicated list of individual IPv4/IPv6 addresses
-      - cidrs: list of explicit CIDR strings (for efficient Shodan search queries)
-    """
-    seen_ips = set()
-    ordered_ips: List[str] = []
-    cidrs: List[str] = []
+def resolve_hostname_all_ipv4(hostname: str) -> list[str]:
+    """Resolve a hostname to all unique IPv4 addresses returned by DNS."""
+    try:
+        infos = socket.getaddrinfo(
+            hostname, None, family=socket.AF_INET, type=socket.SOCK_STREAM
+        )
+    except socket.gaierror:
+        return []
+    return list(dict.fromkeys(info[4][0] for info in infos))
 
-    def add_ip(ip_str: str) -> None:
+
+def parse_targets(
+    raw_targets: list[str],
+) -> tuple[list[str], dict[str, str]]:
+    """Expand IPs, CIDRs, Nmap-style octet ranges, and hostnames into unique IPv4 targets."""
+    targets: list[str] = []
+    seen_ips: set[str] = set()
+    hostnames: dict[str, str] = {}
+
+    def register_ip(ip_str: str, hostname: str | None = None) -> None:
         if ip_str not in seen_ips:
             seen_ips.add(ip_str)
-            ordered_ips.append(ip_str)
+            targets.append(ip_str)
+        if hostname:
+            hostnames.setdefault(ip_str, hostname)
 
-    for item in raw_targets:
-        item = item.strip()
-        if not item or item.startswith("#"):
+    for raw in raw_targets:
+        spec = raw.strip()
+        if not spec:
             continue
 
-        # 1. Full start-end IP range (e.g. 8.8.8.1-8.8.8.50)
-        range_ips = expand_start_end_range(item)
-        if range_ips is not None:
-            for ip_str in range_ips:
-                add_ip(ip_str)
-            continue
-
-        # 2. CIDR notation (IP/prefix or hostname/prefix)
-        if "/" in item:
-            net = None
-            try:
-                net = ipaddress.ip_network(item, strict=False)
-            except ValueError:
-                host_part, _, prefix_part = item.partition("/")
-                try:
-                    resolved = socket.gethostbyname(host_part)
-                    net = ipaddress.ip_network(f"{resolved}/{prefix_part}", strict=False)
-                except (socket.gaierror, ValueError):
-                    net = None
-
-            if net is not None:
-                cidrs.append(str(net))
-                for ip in net:
-                    add_ip(str(ip))
-                continue
-
-        # 3. Nmap-style IPv4 octet range (e.g. 8.8.8.1-50, 8.8.8.1,4,8-12)
-        octet_ips = expand_octet_range(item)
-        if octet_ips is not None:
-            for ip_str in octet_ips:
-                add_ip(ip_str)
-            continue
-
-        # 4. Single IP address
+        # Single IP address
         try:
-            ip_obj = ipaddress.ip_address(item)
-            add_ip(str(ip_obj))
+            addr = ipaddress.ip_address(spec)
+            if isinstance(addr, ipaddress.IPv4Address):
+                register_ip(str(addr))
+            else:
+                print(
+                    f"Warning: skipping IPv6 target '{spec}' (IPv4 only).",
+                    file=sys.stderr,
+                )
             continue
         except ValueError:
             pass
 
-        # 5. Hostname resolution
+        # CIDR block
+        if "/" in spec:
+            try:
+                network = ipaddress.ip_network(spec, strict=False)
+                if not isinstance(network, ipaddress.IPv4Network):
+                    print(
+                        f"Warning: skipping IPv6 CIDR '{spec}' (IPv4 only).",
+                        file=sys.stderr,
+                    )
+                    continue
+                ip_iter = network.hosts() if network.prefixlen < 31 else network
+                for ip_obj in ip_iter:
+                    register_ip(str(ip_obj))
+                continue
+            except ValueError:
+                pass
+
+        # Nmap-style octet range
+        range_ips = expand_nmap_range(spec)
+        if range_ips is not None:
+            for ip_str in range_ips:
+                register_ip(ip_str)
+            continue
+
+        # Hostname resolution (all IPv4 A records)
+        resolved_ips = resolve_hostname_all_ipv4(spec)
+        if not resolved_ips:
+            print(f"Warning: could not resolve hostname '{spec}'.", file=sys.stderr)
+            continue
+        for ip_str in resolved_ips:
+            register_ip(ip_str, hostname=spec)
+
+    return targets, hostnames
+
+
+def load_targets_from_file(path: Path) -> list[str]:
+    """Read whitespace-separated targets from a file, ignoring # comments."""
+    loaded: list[str] = []
+    with path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            cleaned = line.split("#", 1)[0].strip()
+            if cleaned:
+                loaded.extend(cleaned.split())
+    return loaded
+
+
+def guess_service_name(port: int, protocol: str = "tcp") -> str:
+    """Resolve a standard service name for a port using the system services table."""
+    try:
+        return socket.getservbyport(port, protocol)
+    except OSError:
+        return "unknown"
+
+
+def http_get_json(
+    url: str,
+    timeout: float = 15.0,
+    retries: int = 2,
+) -> tuple[int, dict[str, Any] | None]:
+    """Perform an HTTP GET request returning (status_code, parsed_json)."""
+    headers = {
+        "User-Agent": f"nullmap/{VERSION}",
+        "Accept": "application/json",
+    }
+
+    for attempt in range(retries + 1):
+        req = urllib.request.Request(url, headers=headers)
         try:
-            resolved_ip = socket.gethostbyname(item)
-            add_ip(resolved_ip)
-        except socket.gaierror:
-            print(f"Warning: Could not resolve target '{item}', skipping.", file=sys.stderr)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = resp.getcode() or 200
+                body = resp.read().decode("utf-8", errors="replace")
+                try:
+                    payload = json.loads(body)
+                except json.JSONDecodeError:
+                    if attempt < retries:
+                        time.sleep(1.0 * (attempt + 1))
+                        continue
+                    return 0, None
+                return status, payload if isinstance(payload, dict) else None
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            body = exc.read().decode("utf-8", errors="replace")
+            payload: dict[str, Any] | None = None
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except json.JSONDecodeError:
+                pass
 
-    return ordered_ips, cidrs
+            if status == 429 and attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if 500 <= status < 600 and attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            return status, payload
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            return 0, None
+
+    return 0, None
 
 
-def query_internetdb(ip: str) -> Optional[dict]:
+def query_internetdb(ip: str, timeout: float = 15.0) -> dict[str, Any] | None:
     """Query Shodan InternetDB for a single IPv4 address."""
-    if ":" in ip:
-        return None
-
-    status, data = http_get_json(INTERNETDB_URL.format(ip=ip))
+    url = INTERNETDB_URL.format(ip=urllib.parse.quote(ip, safe=""))
+    status, data = http_get_json(url, timeout=timeout)
     if status != 200 or not data:
         return None
 
-    ports_map = {}
-    for port in data.get("ports", []):
-        proto = "tcp"
-        ports_map[(int(port), proto)] = {
-            "service": lookup_service(int(port), proto),
+    ports = sorted(
+        {int(p) for p in data.get("ports", []) if isinstance(p, int) or str(p).isdigit()}
+    )
+    services = [
+        {
+            "port": port,
+            "protocol": "tcp",
+            "state": "open",
+            "service": guess_service_name(port, "tcp"),
             "product": "",
             "version": "",
         }
-
-    if not ports_map:
-        return None
+        for port in ports
+    ]
 
     return {
-        "ip": data.get("ip", ip),
-        "hostnames": data.get("hostnames", []),
-        "ports": ports_map,
+        "ip": ip,
+        "source": "internetdb",
+        "hostnames": [str(h) for h in data.get("hostnames", []) if h],
+        "services": services,
+        "cpes": [str(c) for c in data.get("cpes", []) if c],
+        "tags": [str(t) for t in data.get("tags", []) if t],
+        "vulns": sorted({str(v) for v in data.get("vulns", []) if v}),
+        "org": "",
+        "os": "",
     }
 
 
-def query_shodan_host(ip: str, api_key: str) -> Tuple[int, Optional[dict]]:
-    """Query the Shodan /shodan/host/{ip} endpoint."""
-    url = f"{SHODAN_HOST_URL.format(ip=ip)}?{urllib.parse.urlencode({'key': api_key})}"
-    status, data = http_get_json(url)
+def query_shodan_host(
+    ip: str,
+    api_key: str,
+    timeout: float = 15.0,
+) -> tuple[int, dict[str, Any] | None]:
+    """Query the authenticated Shodan host API for a single IPv4 address."""
+    url = SHODAN_HOST_URL.format(
+        ip=urllib.parse.quote(ip, safe=""),
+        key=urllib.parse.quote(api_key, safe=""),
+    )
+    status, data = http_get_json(url, timeout=timeout)
     if status != 200 or not data:
         return status, None
 
-    ports_map = {}
-    for entry in data.get("data", []):
-        port = int(entry.get("port", 0))
-        if not port:
-            continue
-        proto = entry.get("transport", "tcp").lower()
-        shodan_mod = entry.get("_shodan", {}).get("module", "")
-        service = lookup_service(port, proto)
-        if service == "unknown" and shodan_mod:
-            service = shodan_mod.split("-")[0]
+    if "error" in data and "data" not in data and "ports" not in data:
+        return 401, None
 
-        product = entry.get("product", "") or ""
-        version = entry.get("version", "") or ""
+    service_map: dict[tuple[int, str], dict[str, Any]] = {}
+    cpes: set[str] = set()
+    vulns: set[str] = set()
+
+    raw_vulns = data.get("vulns")
+    if isinstance(raw_vulns, dict):
+        vulns.update(str(v) for v in raw_vulns.keys())
+    elif isinstance(raw_vulns, list):
+        vulns.update(str(v) for v in raw_vulns if v)
+
+    for entry in data.get("data", []):
+        if not isinstance(entry, dict):
+            continue
+        port_raw = entry.get("port")
+        if port_raw is None:
+            continue
+        try:
+            port = int(port_raw)
+        except (TypeError, ValueError):
+            continue
+
+        proto = str(entry.get("transport") or "tcp").lower()
+        shodan_meta = entry.get("_shodan") if isinstance(entry.get("_shodan"), dict) else {}
+        module_name = str(shodan_meta.get("module") or "")
+        service_name = guess_service_name(port, proto)
+        if service_name == "unknown" and module_name:
+            service_name = module_name.split("-", 1)[0]
+
+        product = str(entry.get("product") or "").strip()
+        version = str(entry.get("version") or "").strip()
 
         key = (port, proto)
-        existing = ports_map.get(key)
-        if not existing or (not existing["product"] and product):
-            ports_map[key] = {
-                "service": service,
+        existing = service_map.get(key)
+        if existing is None or (not existing["product"] and product):
+            service_map[key] = {
+                "port": port,
+                "protocol": proto,
+                "state": "open",
+                "service": service_name,
                 "product": product,
                 "version": version,
             }
 
-    if not ports_map:
-        return status, None
+        for cpe_field in ("cpe23", "cpe"):
+            raw_cpes = entry.get(cpe_field)
+            if isinstance(raw_cpes, list):
+                cpes.update(str(c) for c in raw_cpes if c)
 
-    return status, {
-        "ip": data.get("ip_str", ip),
-        "hostnames": data.get("hostnames", []),
-        "ports": ports_map,
+        entry_vulns = entry.get("vulns")
+        if isinstance(entry_vulns, dict):
+            vulns.update(str(v) for v in entry_vulns.keys())
+        elif isinstance(entry_vulns, list):
+            vulns.update(str(v) for v in entry_vulns if v)
+
+    for port_raw in data.get("ports", []):
+        try:
+            port = int(port_raw)
+        except (TypeError, ValueError):
+            continue
+        if not any(existing_port == port for existing_port, _ in service_map):
+            service_map[(port, "tcp")] = {
+                "port": port,
+                "protocol": "tcp",
+                "state": "open",
+                "service": guess_service_name(port, "tcp"),
+                "product": "",
+                "version": "",
+            }
+
+    services = [service_map[k] for k in sorted(service_map.keys())]
+
+    return 200, {
+        "ip": ip,
+        "source": "shodan",
+        "hostnames": [str(h) for h in data.get("hostnames", []) if h],
+        "services": services,
+        "cpes": sorted(cpes),
+        "tags": [str(t) for t in data.get("tags", []) if t],
+        "vulns": sorted(vulns),
+        "org": str(data.get("org") or "").strip(),
+        "os": str(data.get("os") or "").strip(),
     }
 
 
-def query_shodan_cidr(cidr: str, api_key: str) -> Tuple[int, Dict[str, dict]]:
-    """Query Shodan search API for an entire CIDR block (net:<cidr>)."""
-    hosts: Dict[str, dict] = {}
-    page = 1
-
-    while True:
-        params = urllib.parse.urlencode(
-            {"key": api_key, "query": f"net:{cidr}", "page": page}
-        )
-        url = f"{SHODAN_SEARCH_URL}?{params}"
-        status, data = http_get_json(url)
-        if status != 200 or not data:
-            return status, hosts
-
-        matches = data.get("matches", [])
-        if not matches:
-            break
-
-        for entry in matches:
-            ip = entry.get("ip_str")
-            port = int(entry.get("port", 0))
-            if not ip or not port:
-                continue
-
-            proto = entry.get("transport", "tcp").lower()
-            shodan_mod = entry.get("_shodan", {}).get("module", "")
-            service = lookup_service(port, proto)
-            if service == "unknown" and shodan_mod:
-                service = shodan_mod.split("-")[0]
-
-            product = entry.get("product", "") or ""
-            version = entry.get("version", "") or ""
-
-            if ip not in hosts:
-                hosts[ip] = {
-                    "ip": ip,
-                    "hostnames": list(entry.get("hostnames", [])),
-                    "ports": {},
-                }
-            else:
-                for hn in entry.get("hostnames", []):
-                    if hn not in hosts[ip]["hostnames"]:
-                        hosts[ip]["hostnames"].append(hn)
-
-            key = (port, proto)
-            existing = hosts[ip]["ports"].get(key)
-            if not existing or (not existing["product"] and product):
-                hosts[ip]["ports"][key] = {
-                    "service": service,
-                    "product": product,
-                    "version": version,
-                }
-
-        total = data.get("total", 0)
-        if page * 100 >= total:
-            break
-        page += 1
-        time.sleep(1.1)  # Respect Shodan API 1 req/sec rate limit
-
-    return 200, hosts
-
-
 def collect_results(
-    ips: List[str],
-    cidrs: List[str],
-    api_key: Optional[str],
+    targets: list[str],
+    api_key: str | None,
     threads: int,
-) -> Dict[str, dict]:
-    """Gather port data using either Shodan API or InternetDB."""
-    results: Dict[str, dict] = {}
+    timeout: float,
+) -> dict[str, dict[str, Any]]:
+    """Query Shodan host API (if keyed) with automatic fallback to InternetDB."""
+    results: dict[str, dict[str, Any]] = {}
+    remaining_ips = list(targets)
+    use_internetdb_fallback = not bool(api_key)
 
     if api_key:
-        covered_ips = set()
-        fallback_ips: List[str] = []
-
-        # Use net: search for CIDRs first to minimise API calls
-        for cidr in cidrs:
-            status, cidr_hosts = query_shodan_cidr(cidr, api_key)
-            net = ipaddress.ip_network(cidr, strict=False)
-            if status == 200:
-                results.update(cidr_hosts)
-                for ip in net:
-                    covered_ips.add(str(ip))
-                time.sleep(1.1)
-            else:
-                print(
-                    f"Warning: Shodan search for {cidr} returned HTTP {status} "
-                    f"(your API plan may not support 'net:' filters). Falling back to per-IP lookups.",
-                    file=sys.stderr,
-                )
-                for ip in net:
-                    fallback_ips.append(str(ip))
-
-        remaining_ips = [ip for ip in ips if ip not in covered_ips]
-        for ip in fallback_ips:
-            if ip not in remaining_ips and ip not in covered_ips:
-                remaining_ips.append(ip)
-
-        # Query remaining individual IPs via Shodan host endpoint
-        use_internetdb_fallback = False
         for idx, ip in enumerate(remaining_ips):
-            if use_internetdb_fallback:
-                break
-            status, host_info = query_shodan_host(ip, api_key)
+            status, host_info = query_shodan_host(ip, api_key, timeout=timeout)
             if status in (401, 403):
                 print(
                     f"Warning: Shodan host API returned HTTP {status}. "
@@ -407,369 +388,515 @@ def collect_results(
                 use_internetdb_fallback = True
                 remaining_ips = remaining_ips[idx:]
                 break
-            elif status != 200:
+            elif status not in (200, 404):
                 print(
                     f"Warning: Shodan host API returned HTTP {status} for {ip}.",
                     file=sys.stderr,
                 )
             if host_info:
                 results[ip] = host_info
-            if idx < len(remaining_ips) - 1:
-                time.sleep(1.1)
 
-        if use_internetdb_fallback:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as executor:
-                future_map = {executor.submit(query_internetdb, ip): ip for ip in remaining_ips}
-                for future in concurrent.futures.as_completed(future_map):
-                    res = future.result()
-                    if res:
-                        results[res["ip"]] = res
-    else:
-        # No API key: check every split IP individually against InternetDB
-        with concurrent.futures.ThreadPoolExecutor(max_workers=threads) as executor:
-            future_map = {executor.submit(query_internetdb, ip): ip for ip in ips}
+    if use_internetdb_fallback and remaining_ips:
+        worker_count = max(1, min(threads, len(remaining_ips)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+            future_map = {
+                pool.submit(query_internetdb, ip, timeout): ip
+                for ip in remaining_ips
+            }
             for future in concurrent.futures.as_completed(future_map):
-                res = future.result()
-                if res:
-                    results[res["ip"]] = res
+                ip = future_map[future]
+                try:
+                    host_info = future.result()
+                except Exception as exc:
+                    print(
+                        f"Warning: InternetDB lookup failed for {ip}: {exc}",
+                        file=sys.stderr,
+                    )
+                    continue
+                if host_info:
+                    results[ip] = host_info
 
     return results
 
 
-def sort_hosts(results: Dict[str, dict]) -> List[dict]:
-    """Return hosts sorted numerically by IP address."""
-    return sorted(results.values(), key=lambda h: ipaddress.ip_address(h["ip"]))
+def get_display_hostname(
+    ip: str,
+    input_hostnames: dict[str, str],
+    host_info: dict[str, Any],
+) -> str:
+    """Return the preferred hostname to show alongside an IP address."""
+    if ip in input_hostnames:
+        return input_hostnames[ip]
+    api_hosts = host_info.get("hostnames", [])
+    return api_hosts[0] if api_hosts else ""
 
 
-def render_nmap_text(
-    hosts: List[dict],
-    total_ips: int,
+def format_normal(
+    targets: list[str],
+    results: dict[str, dict[str, Any]],
+    input_hostnames: dict[str, str],
     start_dt: datetime.datetime,
     elapsed: float,
-    has_versions: bool,
+    no_port_scan: bool = False,
+    verbose: bool = False,
 ) -> str:
-    """Build standard human-readable Nmap output."""
+    """Render Nmap-compatible normal (.nmap) output."""
+    start_str = start_dt.strftime("%Y-%m-%d %H:%M UTC")
     lines = [
-        f"Starting Nmap {NMAP_SIM_VERSION} ( https://nmap.org ) at "
-        f"{start_dt.strftime('%Y-%m-%d %H:%M %Z').strip()}"
+        f"Starting Nmap {NMAP_COMPAT_VERSION} ( https://nmap.org ) "
+        f"[nullmap passive mode] at {start_str}"
     ]
 
-    for host in hosts:
-        ip = host["ip"]
-        hostnames = host.get("hostnames", [])
-        if hostnames:
-            lines.append(f"Nmap scan report for {hostnames[0]} ({ip})")
+    up_count = 0
+    for ip in targets:
+        host_info = results.get(ip)
+        if not host_info:
+            continue
+        up_count += 1
+
+        display_host = get_display_hostname(ip, input_hostnames, host_info)
+        if display_host:
+            lines.append(f"Nmap scan report for {display_host} ({ip})")
         else:
             lines.append(f"Nmap scan report for {ip}")
         lines.append("Host is up.")
-        lines.append("")
 
-        sorted_ports = sorted(host["ports"].items(), key=lambda x: (x[0][0], x[0][1]))
-        port_strs = [f"{p}/{proto}" for (p, proto), _ in sorted_ports]
-        col_w = max([len("PORT")] + [len(s) for s in port_strs]) + 2
+        if not no_port_scan:
+            services = host_info.get("services", [])
+            if services:
+                has_versions = any(
+                    svc.get("product") or svc.get("version") for svc in services
+                )
+                if has_versions:
+                    lines.append(f"{'PORT':<10}{'STATE':<7}{'SERVICE':<15}VERSION")
+                else:
+                    lines.append(f"{'PORT':<10}{'STATE':<7}SERVICE")
 
-        if has_versions:
-            lines.append(f"{'PORT':<{col_w}}{'STATE':<8}{'SERVICE':<16}VERSION")
-        else:
-            lines.append(f"{'PORT':<{col_w}}{'STATE':<8}SERVICE")
-
-        for (port, proto), info in sorted_ports:
-            port_label = f"{port}/{proto}"
-            service = info["service"]
-            if has_versions:
-                ver = f"{info['product']} {info['version']}".strip()
-                lines.append(f"{port_label:<{col_w}}{'open':<8}{service:<16}{ver}".rstrip())
+                for svc in services:
+                    port_proto = f"{svc['port']}/{svc['protocol']}"
+                    state = svc.get("state", "open")
+                    service = svc.get("service", "unknown")
+                    ver = " ".join(
+                        part for part in (svc.get("product"), svc.get("version")) if part
+                    )
+                    if has_versions:
+                        row = f"{port_proto:<10}{state:<7}{service:<15}{ver}".rstrip()
+                    else:
+                        row = f"{port_proto:<10}{state:<7}{service}".rstrip()
+                    lines.append(row)
             else:
-                lines.append(f"{port_label:<{col_w}}{'open':<8}{service}")
+                lines.append("All queried ports are closed or not indexed.")
+
+            if host_info.get("org"):
+                lines.append(f"Organisation: {host_info['org']}")
+            if host_info.get("os"):
+                lines.append(f"OS details: {host_info['os']}")
+            if verbose:
+                if host_info.get("hostnames"):
+                    lines.append(f"|_Hostnames: {', '.join(host_info['hostnames'])}")
+                if host_info.get("tags"):
+                    lines.append(f"|_Tags: {', '.join(host_info['tags'])}")
+                if host_info.get("cpes"):
+                    lines.append(f"|_CPEs: {', '.join(host_info['cpes'])}")
+            if host_info.get("vulns"):
+                lines.append(f"|_Vulns: {', '.join(host_info['vulns'])}")
+
         lines.append("")
 
-    up_count = len(hosts)
+    total = len(targets)
+    addr_word = "IP address" if total == 1 else "IP addresses"
     host_word = "host" if up_count == 1 else "hosts"
-    ip_word = "IP address" if total_ips == 1 else "IP addresses"
     lines.append(
-        f"Nmap done: {total_ips} {ip_word} ({up_count} {host_word} up) "
+        f"Nmap done: {total} {addr_word} ({up_count} {host_word} up) "
         f"scanned in {elapsed:.2f} seconds"
     )
     return "\n".join(lines) + "\n"
 
 
-def render_gnmap(
-    hosts: List[dict],
-    total_ips: int,
+def format_gnmap(
+    targets: list[str],
+    results: dict[str, dict[str, Any]],
+    input_hostnames: dict[str, str],
+    argv_str: str,
     start_dt: datetime.datetime,
     end_dt: datetime.datetime,
     elapsed: float,
-    cmd_args: str,
+    no_port_scan: bool = False,
 ) -> str:
-    """Build Nmap grepable (.gnmap) output."""
+    """Render Nmap-compatible greppable (.gnmap) output."""
+    start_str = start_dt.strftime("%a %b %d %H:%M:%S %Y")
+    end_str = end_dt.strftime("%a %b %d %H:%M:%S %Y")
     lines = [
-        f"# Nmap {NMAP_SIM_VERSION} scan initiated {start_dt.strftime('%a %b %d %H:%M:%S %Y')} "
-        f"as: {cmd_args}"
+        f"# Nmap {NMAP_COMPAT_VERSION} scan initiated {start_str} as: {argv_str}"
     ]
 
-    for host in hosts:
-        ip = host["ip"]
-        hostname = host["hostnames"][0] if host.get("hostnames") else ""
-        lines.append(f"Host: {ip} ({hostname})\tStatus: Up")
+    up_count = 0
+    for ip in targets:
+        host_info = results.get(ip)
+        if not host_info:
+            continue
+        up_count += 1
+        display_host = get_display_hostname(ip, input_hostnames, host_info)
+        lines.append(f"Host: {ip} ({display_host})\tStatus: Up")
 
-        sorted_ports = sorted(host["ports"].items(), key=lambda x: (x[0][0], x[0][1]))
-        port_entries = []
-        for (port, proto), info in sorted_ports:
-            service = clean_gnmap_str(info["service"])
-            ver = clean_gnmap_str(f"{info['product']} {info['version']}".strip())
-            port_entries.append(f"{port}/open/{proto}//{service}//{ver}/")
+        if not no_port_scan:
+            services = host_info.get("services", [])
+            if services:
+                port_entries = []
+                for svc in services:
+                    ver = " ".join(
+                        part for part in (svc.get("product"), svc.get("version")) if part
+                    ).replace("/", "_")
+                    port_entries.append(
+                        f"{svc['port']}/{svc.get('state', 'open')}/"
+                        f"{svc.get('protocol', 'tcp')}//{svc.get('service', 'unknown')}//{ver}/"
+                    )
+                lines.append(
+                    f"Host: {ip} ({display_host})\tPorts: {', '.join(port_entries)}"
+                )
 
-        lines.append(f"Host: {ip} ({hostname})\tPorts: {', '.join(port_entries)}")
-
-    up_count = len(hosts)
+    total = len(targets)
+    addr_word = "IP address" if total == 1 else "IP addresses"
     host_word = "host" if up_count == 1 else "hosts"
-    ip_word = "IP address" if total_ips == 1 else "IP addresses"
     lines.append(
-        f"# Nmap done at {end_dt.strftime('%a %b %d %H:%M:%S %Y')} -- "
-        f"{total_ips} {ip_word} ({up_count} {host_word} up) scanned in {elapsed:.2f} seconds"
+        f"# Nmap done at {end_str} -- {total} {addr_word} "
+        f"({up_count} {host_word} up) scanned in {elapsed:.2f} seconds"
     )
     return "\n".join(lines) + "\n"
 
 
-def render_xml(
-    hosts: List[dict],
-    total_ips: int,
-    start_ts: int,
-    end_ts: int,
+def format_xml(
+    targets: list[str],
+    results: dict[str, dict[str, Any]],
+    input_hostnames: dict[str, str],
+    argv_str: str,
     start_dt: datetime.datetime,
     end_dt: datetime.datetime,
     elapsed: float,
-    cmd_args: str,
+    no_port_scan: bool = False,
 ) -> str:
-    """Build Nmap XML (.xml) output."""
+    """Render Nmap-compatible XML (.xml) output."""
+    start_ts = str(int(start_dt.timestamp()))
+    end_ts = str(int(end_dt.timestamp()))
+    start_str = start_dt.strftime("%a %b %d %H:%M:%S %Y")
+    end_str = end_dt.strftime("%a %b %d %H:%M:%S %Y")
+
     root = ET.Element(
         "nmaprun",
         {
             "scanner": "nmap",
-            "args": clean_xml_str(cmd_args),
-            "start": str(start_ts),
-            "startstr": start_dt.strftime("%a %b %d %H:%M:%S %Y"),
-            "version": NMAP_SIM_VERSION,
+            "args": argv_str,
+            "start": start_ts,
+            "startstr": start_str,
+            "version": f"{NMAP_COMPAT_VERSION}-nullmap",
             "xmloutputversion": "1.05",
         },
     )
 
-    ET.SubElement(
-        root,
-        "scaninfo",
-        {"type": "passive", "protocol": "tcp", "numservices": "0", "services": ""},
-    )
-    ET.SubElement(root, "verbose", {"level": "0"})
-    ET.SubElement(root, "debugging", {"level": "0"})
-
-    for host in hosts:
-        host_el = ET.SubElement(
-            root, "host", {"starttime": str(start_ts), "endtime": str(end_ts)}
+    if not no_port_scan:
+        ET.SubElement(
+            root,
+            "scaninfo",
+            {
+                "type": "passive",
+                "protocol": "tcp",
+                "numservices": "0",
+                "services": "",
+            },
         )
+
+    up_count = 0
+    for ip in targets:
+        host_info = results.get(ip)
+        if not host_info:
+            continue
+        up_count += 1
+
+        host_el = ET.SubElement(root, "host")
         ET.SubElement(
             host_el,
             "status",
-            {"state": "up", "reason": "shodan-passive", "reason_ttl": "0"},
+            {"state": "up", "reason": f"{host_info.get('source', 'shodan')}-passive"},
         )
-
-        addr_type = "ipv6" if ":" in host["ip"] else "ipv4"
-        ET.SubElement(host_el, "address", {"addr": host["ip"], "addrtype": addr_type})
+        ET.SubElement(host_el, "address", {"addr": ip, "addrtype": "ipv4"})
 
         hostnames_el = ET.SubElement(host_el, "hostnames")
-        for hn in host.get("hostnames", []):
+        seen_names: set[str] = set()
+        if ip in input_hostnames:
+            user_host = input_hostnames[ip]
             ET.SubElement(
-                hostnames_el, "hostname", {"name": clean_xml_str(hn), "type": "PTR"}
+                hostnames_el, "hostname", {"name": user_host, "type": "user"}
             )
+            seen_names.add(user_host)
+        for ptr_name in host_info.get("hostnames", []):
+            if ptr_name not in seen_names:
+                ET.SubElement(
+                    hostnames_el, "hostname", {"name": ptr_name, "type": "PTR"}
+                )
+                seen_names.add(ptr_name)
 
-        ports_el = ET.SubElement(host_el, "ports")
-        sorted_ports = sorted(host["ports"].items(), key=lambda x: (x[0][0], x[0][1]))
-        for (port, proto), info in sorted_ports:
-            port_el = ET.SubElement(
-                ports_el, "port", {"protocol": proto, "portid": str(port)}
-            )
-            ET.SubElement(
-                port_el,
-                "state",
-                {"state": "open", "reason": "shodan-passive", "reason_ttl": "0"},
-            )
-            svc_attrs = {
-                "name": clean_xml_str(info["service"]),
-                "method": "shodan",
-                "conf": "10",
-            }
-            if info["product"]:
-                svc_attrs["product"] = clean_xml_str(info["product"])
-            if info["version"]:
-                svc_attrs["version"] = clean_xml_str(info["version"])
-            ET.SubElement(port_el, "service", svc_attrs)
+        if not no_port_scan:
+            ports_el = ET.SubElement(host_el, "ports")
+            for svc in host_info.get("services", []):
+                port_el = ET.SubElement(
+                    ports_el,
+                    "port",
+                    {
+                        "protocol": str(svc.get("protocol", "tcp")),
+                        "portid": str(svc["port"]),
+                    },
+                )
+                ET.SubElement(
+                    port_el,
+                    "state",
+                    {
+                        "state": str(svc.get("state", "open")),
+                        "reason": f"{host_info.get('source', 'shodan')}-passive",
+                    },
+                )
+                svc_attrs = {"name": str(svc.get("service", "unknown"))}
+                if svc.get("product"):
+                    svc_attrs["product"] = str(svc["product"])
+                if svc.get("version"):
+                    svc_attrs["version"] = str(svc["version"])
+                ET.SubElement(port_el, "service", svc_attrs)
 
-    up_count = len(hosts)
-    down_count = max(0, total_ips - up_count)
+    total = len(targets)
+    down_count = total - up_count
+    addr_word = "IP address" if total == 1 else "IP addresses"
     host_word = "host" if up_count == 1 else "hosts"
-    ip_word = "IP address" if total_ips == 1 else "IP addresses"
     summary = (
-        f"Nmap done at {end_dt.strftime('%a %b %d %H:%M:%S %Y')}; "
-        f"{total_ips} {ip_word} ({up_count} {host_word} up) scanned in {elapsed:.2f} seconds"
+        f"Nmap done at {end_str}; {total} {addr_word} "
+        f"({up_count} {host_word} up) scanned in {elapsed:.2f} seconds"
     )
 
-    runstats = ET.SubElement(root, "runstats")
+    runstats_el = ET.SubElement(root, "runstats")
     ET.SubElement(
-        runstats,
+        runstats_el,
         "finished",
         {
-            "time": str(end_ts),
-            "timestr": end_dt.strftime("%a %b %d %H:%M:%S %Y"),
+            "time": end_ts,
+            "timestr": end_str,
             "elapsed": f"{elapsed:.2f}",
             "summary": summary,
             "exit": "success",
         },
     )
     ET.SubElement(
-        runstats,
+        runstats_el,
         "hosts",
-        {"up": str(up_count), "down": str(down_count), "total": str(total_ips)},
+        {"up": str(up_count), "down": str(down_count), "total": str(total)},
     )
 
     if hasattr(ET, "indent"):
         ET.indent(root, space="  ")
 
     xml_body = ET.tostring(root, encoding="unicode")
-    return f'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE nmaprun>\n{xml_body}\n'
+    return f'<?xml version="1.0" encoding="UTF-8"?>\n{xml_body}\n'
 
 
-def write_ip_list(path: str, ips: List[str]) -> None:
-    """Write a newline-delimited list of IP addresses to disk."""
-    with open(path, "w", encoding="utf-8") as fh:
-        if ips:
-            fh.write("\n".join(ips) + "\n")
+def format_ip_list(targets: list[str], results: dict[str, dict[str, Any]]) -> str:
+    """Render a newline-delimited list of live IPv4 addresses."""
+    live_ips = [ip for ip in targets if ip in results]
+    return ("\n".join(live_ips) + "\n") if live_ips else ""
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """Create the command-line argument parser."""
     parser = argparse.ArgumentParser(
-        description="Passive Nmap-style port monitor using Shodan API or InternetDB."
+        prog="nullmap",
+        description=(
+            "Passive Nmap-style port scanner querying Shodan InternetDB "
+            "or the Shodan API without sending packets to targets."
+        ),
     )
     parser.add_argument(
         "targets",
         nargs="*",
-        help=(
-            "Target IPs, CIDRs (8.8.8.0/24), start-end ranges (8.8.8.1-8.8.8.50), "
-            "Nmap octet ranges (8.8.8.1-50), or hostnames."
-        ),
+        help="Target IPv4 addresses, CIDRs, Nmap-style octet ranges, or hostnames.",
     )
     parser.add_argument(
         "-iL",
-        dest="input_file",
-        help="Read targets from a file (whitespace or newline separated).",
-    )
-    parser.add_argument(
-        "-sn",
-        dest="no_query",
-        action="store_true",
-        help="Expand targets and output IPs only without querying Shodan or InternetDB.",
-    )
-    parser.add_argument(
-        "-oA",
-        dest="output_base",
-        help="Output filename prefix for .nmap, .xml, and .gnmap (defaults to timestamped name).",
-    )
-    parser.add_argument(
-        "-oI",
-        "--output-ips",
-        dest="output_ips",
-        help="Write IP addresses (one per line) to a file (expanded targets with -sn, live hosts otherwise).",
-    )
-    parser.add_argument(
-        "--ips-only",
-        dest="ips_only",
-        action="store_true",
-        help="Print only live IP addresses to stdout instead of full Nmap output (still writes scan files).",
+        "--input-list",
+        dest="input_list",
+        type=Path,
+        help="Read targets from a file (one or more per line).",
     )
     parser.add_argument(
         "-k",
         "--api-key",
         dest="api_key",
         default=os.environ.get("SHODAN_API_KEY"),
-        help="Shodan API key (defaults to SHODAN_API_KEY env var; uses InternetDB if omitted).",
+        help="Shodan API key (defaults to SHODAN_API_KEY environment variable).",
     )
     parser.add_argument(
         "-t",
         "--threads",
         type=int,
-        default=10,
-        help="Concurrent threads for InternetDB lookups (default: 10).",
+        default=5,
+        help="Number of concurrent threads for InternetDB queries (default: 5).",
     )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=15.0,
+        help="HTTP request timeout in seconds (default: 15).",
+    )
+    parser.add_argument(
+        "-sn",
+        action="store_true",
+        help="Host discovery mode: omit port tables from scan output.",
+    )
+    parser.add_argument(
+        "--ips-only",
+        action="store_true",
+        help="Print only live IP addresses (one per line) to stdout.",
+    )
+    parser.add_argument(
+        "-oN",
+        dest="output_normal",
+        type=Path,
+        help="Write scan output in normal (.nmap) format to a file.",
+    )
+    parser.add_argument(
+        "-oX",
+        dest="output_xml",
+        type=Path,
+        help="Write scan output in XML (.xml) format to a file.",
+    )
+    parser.add_argument(
+        "-oG",
+        dest="output_gnmap",
+        type=Path,
+        help="Write scan output in greppable (.gnmap) format to a file.",
+    )
+    parser.add_argument(
+        "-oA",
+        dest="output_all",
+        type=Path,
+        help="Write output in .nmap, .xml, and .gnmap formats using this basename.",
+    )
+    parser.add_argument(
+        "-oI",
+        dest="output_ips",
+        type=Path,
+        help="Write live IP addresses (one per line) to a file.",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Include additional Shodan/InternetDB metadata (hostnames, tags, CPEs).",
+    )
+    return parser
 
-    args = parser.parse_args()
+
+def write_output(path: Path, content: str) -> None:
+    """Create parent directories if needed and write text output to disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
 
     raw_targets = list(args.targets)
-    if args.input_file:
-        try:
-            with open(args.input_file, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    cleaned = line.split("#", 1)[0].strip()
-                    if cleaned:
-                        raw_targets.extend(cleaned.split())
-        except OSError as err:
-            print(f"Error reading target file '{args.input_file}': {err}", file=sys.stderr)
-            sys.exit(1)
+    if args.input_list:
+        if not args.input_list.is_file():
+            print(
+                f"Error: input file not found: {args.input_list}",
+                file=sys.stderr,
+            )
+            return 1
+        raw_targets.extend(load_targets_from_file(args.input_list))
 
     if not raw_targets:
-        parser.print_help()
-        sys.exit(1)
+        parser.print_usage(sys.stderr)
+        print("Error: no targets specified.", file=sys.stderr)
+        return 1
 
-    ips, cidrs = parse_targets(raw_targets)
-    if not ips:
-        print("Error: No valid targets provided.", file=sys.stderr)
-        sys.exit(1)
+    targets, input_hostnames = parse_targets(raw_targets)
+    if not targets:
+        print("Error: no valid IPv4 targets resolved.", file=sys.stderr)
+        return 1
 
-    # -sn mode: output expanded IPs and exit without querying Shodan/InternetDB
-    if args.no_query:
-        sys.stdout.write("\n".join(ips) + "\n")
-        if args.output_ips:
-            write_ip_list(args.output_ips, ips)
-        return
-
+    start_dt = datetime.datetime.now(datetime.timezone.utc)
     start_mono = time.monotonic()
-    start_dt = datetime.datetime.now().astimezone()
-    start_ts = int(start_dt.timestamp())
 
-    results = collect_results(ips, cidrs, args.api_key, args.threads)
-    sorted_hosts = sort_hosts(results)
-    live_ips = [host["ip"] for host in sorted_hosts]
+    results = collect_results(
+        targets=targets,
+        api_key=args.api_key,
+        threads=args.threads,
+        timeout=args.timeout,
+    )
 
-    end_dt = datetime.datetime.now().astimezone()
-    end_ts = int(end_dt.timestamp())
     elapsed = time.monotonic() - start_mono
+    end_dt = datetime.datetime.now(datetime.timezone.utc)
 
-    cmd_args = " ".join(sys.argv)
-    has_versions = bool(args.api_key) and any(
-        info["product"] or info["version"]
-        for host in sorted_hosts
-        for info in host["ports"].values()
-    )
+    argv_tokens = sys.argv if argv is None else ["nullmap.py", *argv]
+    argv_str = " ".join(shlex.quote(tok) for tok in argv_tokens)
 
-    nmap_out = render_nmap_text(sorted_hosts, len(ips), start_dt, elapsed, has_versions)
-    gnmap_out = render_gnmap(sorted_hosts, len(ips), start_dt, end_dt, elapsed, cmd_args)
-    xml_out = render_xml(
-        sorted_hosts, len(ips), start_ts, end_ts, start_dt, end_dt, elapsed, cmd_args
+    normal_out = format_normal(
+        targets=targets,
+        results=results,
+        input_hostnames=input_hostnames,
+        start_dt=start_dt,
+        elapsed=elapsed,
+        no_port_scan=args.sn,
+        verbose=args.verbose,
     )
+    ip_list_out = format_ip_list(targets, results)
 
     if args.ips_only:
-        if live_ips:
-            sys.stdout.write("\n".join(live_ips) + "\n")
+        sys.stdout.write(ip_list_out)
     else:
-        sys.stdout.write(nmap_out)
+        sys.stdout.write(normal_out)
 
-    # Write .nmap, .xml, and .gnmap files
-    base_name = args.output_base or f"shodan_scan_{start_dt.strftime('%Y%m%d_%H%M%S')}"
-    for ext, content in ((".nmap", nmap_out), (".gnmap", gnmap_out), (".xml", xml_out)):
-        path = f"{base_name}{ext}"
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(content)
+    normal_path = args.output_normal
+    xml_path = args.output_xml
+    gnmap_path = args.output_gnmap
+
+    if args.output_all:
+        base_str = str(args.output_all)
+        normal_path = normal_path or Path(f"{base_str}.nmap")
+        xml_path = xml_path or Path(f"{base_str}.xml")
+        gnmap_path = gnmap_path or Path(f"{base_str}.gnmap")
+
+    if normal_path:
+        write_output(normal_path, normal_out)
+
+    if xml_path:
+        xml_out = format_xml(
+            targets=targets,
+            results=results,
+            input_hostnames=input_hostnames,
+            argv_str=argv_str,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            elapsed=elapsed,
+            no_port_scan=args.sn,
+        )
+        write_output(xml_path, xml_out)
+
+    if gnmap_path:
+        gnmap_out = format_gnmap(
+            targets=targets,
+            results=results,
+            input_hostnames=input_hostnames,
+            argv_str=argv_str,
+            start_dt=start_dt,
+            end_dt=end_dt,
+            elapsed=elapsed,
+            no_port_scan=args.sn,
+        )
+        write_output(gnmap_path, gnmap_out)
 
     if args.output_ips:
-        write_ip_list(args.output_ips, live_ips)
+        write_output(args.output_ips, ip_list_out)
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

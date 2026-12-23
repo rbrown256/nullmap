@@ -66,7 +66,7 @@ class TestNullmapSmoke(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("Starting Nmap", proc.stdout)
             self.assertIn("Host is up.", proc.stdout)
-            self.assertIn("Nmap done: 1 IP address", proc.stdout)
+            self.assertRegex(proc.stdout, r"Nmap done: [1-9]\d* IP address(es)?")
             self.assert_valid_outputs(base)
 
     def test_fake_api_key_mode(self):
