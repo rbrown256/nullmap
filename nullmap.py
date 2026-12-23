@@ -422,13 +422,16 @@ def collect_results(
 def get_display_hostname(
     ip: str,
     input_hostnames: dict[str, str],
-    host_info: dict[str, Any],
+    host_info: dict[str, Any] | None = None,
 ) -> str:
     """Return the preferred hostname to show alongside an IP address."""
     if ip in input_hostnames:
         return input_hostnames[ip]
-    api_hosts = host_info.get("hostnames", [])
-    return api_hosts[0] if api_hosts else ""
+    if host_info:
+        api_hosts = host_info.get("hostnames", [])
+        if api_hosts:
+            return api_hosts[0]
+    return ""
 
 
 def format_normal(
@@ -438,70 +441,80 @@ def format_normal(
     start_dt: datetime.datetime,
     elapsed: float,
     no_port_scan: bool = False,
+    list_scan: bool = False,
     verbose: bool = False,
 ) -> str:
     """Render Nmap-compatible normal (.nmap) output."""
     start_str = start_dt.strftime("%Y-%m-%d %H:%M UTC")
+    mode_label = "nullmap list scan" if list_scan else "nullmap passive mode"
     lines = [
         f"Starting Nmap {NMAP_COMPAT_VERSION} ( https://nmap.org ) "
-        f"[nullmap passive mode] at {start_str}"
+        f"[{mode_label}] at {start_str}"
     ]
 
     up_count = 0
-    for ip in targets:
-        host_info = results.get(ip)
-        if not host_info:
-            continue
-        up_count += 1
+    if list_scan:
+        for ip in targets:
+            display_host = get_display_hostname(ip, input_hostnames)
+            if display_host:
+                lines.append(f"Nmap scan report for {display_host} ({ip})")
+            else:
+                lines.append(f"Nmap scan report for {ip}")
+    else:
+        for ip in targets:
+            host_info = results.get(ip)
+            if not host_info:
+                continue
+            up_count += 1
 
-        display_host = get_display_hostname(ip, input_hostnames, host_info)
-        if display_host:
-            lines.append(f"Nmap scan report for {display_host} ({ip})")
-        else:
-            lines.append(f"Nmap scan report for {ip}")
-        lines.append("Host is up.")
+            display_host = get_display_hostname(ip, input_hostnames, host_info)
+            if display_host:
+                lines.append(f"Nmap scan report for {display_host} ({ip})")
+            else:
+                lines.append(f"Nmap scan report for {ip}")
+            lines.append("Host is up.")
 
-        if not no_port_scan:
-            services = host_info.get("services", [])
-            if services:
-                has_versions = any(
-                    svc.get("product") or svc.get("version") for svc in services
-                )
-                if has_versions:
-                    lines.append(f"{'PORT':<10}{'STATE':<7}{'SERVICE':<15}VERSION")
-                else:
-                    lines.append(f"{'PORT':<10}{'STATE':<7}SERVICE")
-
-                for svc in services:
-                    port_proto = f"{svc['port']}/{svc['protocol']}"
-                    state = svc.get("state", "open")
-                    service = svc.get("service", "unknown")
-                    ver = " ".join(
-                        part for part in (svc.get("product"), svc.get("version")) if part
+            if not no_port_scan:
+                services = host_info.get("services", [])
+                if services:
+                    has_versions = any(
+                        svc.get("product") or svc.get("version") for svc in services
                     )
                     if has_versions:
-                        row = f"{port_proto:<10}{state:<7}{service:<15}{ver}".rstrip()
+                        lines.append(f"{'PORT':<10}{'STATE':<7}{'SERVICE':<15}VERSION")
                     else:
-                        row = f"{port_proto:<10}{state:<7}{service}".rstrip()
-                    lines.append(row)
-            else:
-                lines.append("All queried ports are closed or not indexed.")
+                        lines.append(f"{'PORT':<10}{'STATE':<7}SERVICE")
 
-            if host_info.get("org"):
-                lines.append(f"Organisation: {host_info['org']}")
-            if host_info.get("os"):
-                lines.append(f"OS details: {host_info['os']}")
-            if verbose:
-                if host_info.get("hostnames"):
-                    lines.append(f"|_Hostnames: {', '.join(host_info['hostnames'])}")
-                if host_info.get("tags"):
-                    lines.append(f"|_Tags: {', '.join(host_info['tags'])}")
-                if host_info.get("cpes"):
-                    lines.append(f"|_CPEs: {', '.join(host_info['cpes'])}")
-            if host_info.get("vulns"):
-                lines.append(f"|_Vulns: {', '.join(host_info['vulns'])}")
+                    for svc in services:
+                        port_proto = f"{svc['port']}/{svc['protocol']}"
+                        state = svc.get("state", "open")
+                        service = svc.get("service", "unknown")
+                        ver = " ".join(
+                            part for part in (svc.get("product"), svc.get("version")) if part
+                        )
+                        if has_versions:
+                            row = f"{port_proto:<10}{state:<7}{service:<15}{ver}".rstrip()
+                        else:
+                            row = f"{port_proto:<10}{state:<7}{service}".rstrip()
+                        lines.append(row)
+                else:
+                    lines.append("All queried ports are closed or not indexed.")
 
-        lines.append("")
+                if host_info.get("org"):
+                    lines.append(f"Organisation: {host_info['org']}")
+                if host_info.get("os"):
+                    lines.append(f"OS details: {host_info['os']}")
+                if verbose:
+                    if host_info.get("hostnames"):
+                        lines.append(f"|_Hostnames: {', '.join(host_info['hostnames'])}")
+                    if host_info.get("tags"):
+                        lines.append(f"|_Tags: {', '.join(host_info['tags'])}")
+                    if host_info.get("cpes"):
+                        lines.append(f"|_CPEs: {', '.join(host_info['cpes'])}")
+                if host_info.get("vulns"):
+                    lines.append(f"|_Vulns: {', '.join(host_info['vulns'])}")
+
+            lines.append("")
 
     total = len(targets)
     addr_word = "IP address" if total == 1 else "IP addresses"
@@ -522,6 +535,7 @@ def format_gnmap(
     end_dt: datetime.datetime,
     elapsed: float,
     no_port_scan: bool = False,
+    list_scan: bool = False,
 ) -> str:
     """Render Nmap-compatible greppable (.gnmap) output."""
     start_str = start_dt.strftime("%a %b %d %H:%M:%S %Y")
@@ -531,29 +545,34 @@ def format_gnmap(
     ]
 
     up_count = 0
-    for ip in targets:
-        host_info = results.get(ip)
-        if not host_info:
-            continue
-        up_count += 1
-        display_host = get_display_hostname(ip, input_hostnames, host_info)
-        lines.append(f"Host: {ip} ({display_host})\tStatus: Up")
+    if list_scan:
+        for ip in targets:
+            display_host = get_display_hostname(ip, input_hostnames)
+            lines.append(f"Host: {ip} ({display_host})\tStatus: Unknown")
+    else:
+        for ip in targets:
+            host_info = results.get(ip)
+            if not host_info:
+                continue
+            up_count += 1
+            display_host = get_display_hostname(ip, input_hostnames, host_info)
+            lines.append(f"Host: {ip} ({display_host})\tStatus: Up")
 
-        if not no_port_scan:
-            services = host_info.get("services", [])
-            if services:
-                port_entries = []
-                for svc in services:
-                    ver = " ".join(
-                        part for part in (svc.get("product"), svc.get("version")) if part
-                    ).replace("/", "_")
-                    port_entries.append(
-                        f"{svc['port']}/{svc.get('state', 'open')}/"
-                        f"{svc.get('protocol', 'tcp')}//{svc.get('service', 'unknown')}//{ver}/"
+            if not no_port_scan:
+                services = host_info.get("services", [])
+                if services:
+                    port_entries = []
+                    for svc in services:
+                        ver = " ".join(
+                            part for part in (svc.get("product"), svc.get("version")) if part
+                        ).replace("/", "_")
+                        port_entries.append(
+                            f"{svc['port']}/{svc.get('state', 'open')}/"
+                            f"{svc.get('protocol', 'tcp')}//{svc.get('service', 'unknown')}//{ver}/"
+                        )
+                    lines.append(
+                        f"Host: {ip} ({display_host})\tPorts: {', '.join(port_entries)}"
                     )
-                lines.append(
-                    f"Host: {ip} ({display_host})\tPorts: {', '.join(port_entries)}"
-                )
 
     total = len(targets)
     addr_word = "IP address" if total == 1 else "IP addresses"
@@ -574,6 +593,7 @@ def format_xml(
     end_dt: datetime.datetime,
     elapsed: float,
     no_port_scan: bool = False,
+    list_scan: bool = False,
 ) -> str:
     """Render Nmap-compatible XML (.xml) output."""
     start_ts = str(int(start_dt.timestamp()))
@@ -593,7 +613,7 @@ def format_xml(
         },
     )
 
-    if not no_port_scan:
+    if not no_port_scan and not list_scan:
         ET.SubElement(
             root,
             "scaninfo",
@@ -606,63 +626,80 @@ def format_xml(
         )
 
     up_count = 0
-    for ip in targets:
-        host_info = results.get(ip)
-        if not host_info:
-            continue
-        up_count += 1
-
-        host_el = ET.SubElement(root, "host")
-        ET.SubElement(
-            host_el,
-            "status",
-            {"state": "up", "reason": f"{host_info.get('source', 'shodan')}-passive"},
-        )
-        ET.SubElement(host_el, "address", {"addr": ip, "addrtype": "ipv4"})
-
-        hostnames_el = ET.SubElement(host_el, "hostnames")
-        seen_names: set[str] = set()
-        if ip in input_hostnames:
-            user_host = input_hostnames[ip]
+    if list_scan:
+        for ip in targets:
+            host_el = ET.SubElement(root, "host")
             ET.SubElement(
-                hostnames_el, "hostname", {"name": user_host, "type": "user"}
+                host_el,
+                "status",
+                {"state": "unknown", "reason": "list-scan"},
             )
-            seen_names.add(user_host)
-        for ptr_name in host_info.get("hostnames", []):
-            if ptr_name not in seen_names:
+            ET.SubElement(host_el, "address", {"addr": ip, "addrtype": "ipv4"})
+            hostnames_el = ET.SubElement(host_el, "hostnames")
+            if ip in input_hostnames:
                 ET.SubElement(
-                    hostnames_el, "hostname", {"name": ptr_name, "type": "PTR"}
+                    hostnames_el,
+                    "hostname",
+                    {"name": input_hostnames[ip], "type": "user"},
                 )
-                seen_names.add(ptr_name)
+    else:
+        for ip in targets:
+            host_info = results.get(ip)
+            if not host_info:
+                continue
+            up_count += 1
 
-        if not no_port_scan:
-            ports_el = ET.SubElement(host_el, "ports")
-            for svc in host_info.get("services", []):
-                port_el = ET.SubElement(
-                    ports_el,
-                    "port",
-                    {
-                        "protocol": str(svc.get("protocol", "tcp")),
-                        "portid": str(svc["port"]),
-                    },
-                )
+            host_el = ET.SubElement(root, "host")
+            ET.SubElement(
+                host_el,
+                "status",
+                {"state": "up", "reason": f"{host_info.get('source', 'shodan')}-passive"},
+            )
+            ET.SubElement(host_el, "address", {"addr": ip, "addrtype": "ipv4"})
+
+            hostnames_el = ET.SubElement(host_el, "hostnames")
+            seen_names: set[str] = set()
+            if ip in input_hostnames:
+                user_host = input_hostnames[ip]
                 ET.SubElement(
-                    port_el,
-                    "state",
-                    {
-                        "state": str(svc.get("state", "open")),
-                        "reason": f"{host_info.get('source', 'shodan')}-passive",
-                    },
+                    hostnames_el, "hostname", {"name": user_host, "type": "user"}
                 )
-                svc_attrs = {"name": str(svc.get("service", "unknown"))}
-                if svc.get("product"):
-                    svc_attrs["product"] = str(svc["product"])
-                if svc.get("version"):
-                    svc_attrs["version"] = str(svc["version"])
-                ET.SubElement(port_el, "service", svc_attrs)
+                seen_names.add(user_host)
+            for ptr_name in host_info.get("hostnames", []):
+                if ptr_name not in seen_names:
+                    ET.SubElement(
+                        hostnames_el, "hostname", {"name": ptr_name, "type": "PTR"}
+                    )
+                    seen_names.add(ptr_name)
+
+            if not no_port_scan:
+                ports_el = ET.SubElement(host_el, "ports")
+                for svc in host_info.get("services", []):
+                    port_el = ET.SubElement(
+                        ports_el,
+                        "port",
+                        {
+                            "protocol": str(svc.get("protocol", "tcp")),
+                            "portid": str(svc["port"]),
+                        },
+                    )
+                    ET.SubElement(
+                        port_el,
+                        "state",
+                        {
+                            "state": str(svc.get("state", "open")),
+                            "reason": f"{host_info.get('source', 'shodan')}-passive",
+                        },
+                    )
+                    svc_attrs = {"name": str(svc.get("service", "unknown"))}
+                    if svc.get("product"):
+                        svc_attrs["product"] = str(svc["product"])
+                    if svc.get("version"):
+                        svc_attrs["version"] = str(svc["version"])
+                    ET.SubElement(port_el, "service", svc_attrs)
 
     total = len(targets)
-    down_count = total - up_count
+    down_count = 0 if list_scan else (total - up_count)
     addr_word = "IP address" if total == 1 else "IP addresses"
     host_word = "host" if up_count == 1 else "hosts"
     summary = (
@@ -695,10 +732,14 @@ def format_xml(
     return f'<?xml version="1.0" encoding="UTF-8"?>\n{xml_body}\n'
 
 
-def format_ip_list(targets: list[str], results: dict[str, dict[str, Any]]) -> str:
-    """Render a newline-delimited list of live IPv4 addresses."""
-    live_ips = [ip for ip in targets if ip in results]
-    return ("\n".join(live_ips) + "\n") if live_ips else ""
+def format_ip_list(
+    targets: list[str],
+    results: dict[str, dict[str, Any]],
+    list_scan: bool = False,
+) -> str:
+    """Render a newline-delimited list of target or live IPv4 addresses."""
+    ips = targets if list_scan else [ip for ip in targets if ip in results]
+    return ("\n".join(ips) + "\n") if ips else ""
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -742,15 +783,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=15.0,
         help="HTTP request timeout in seconds (default: 15).",
     )
-    parser.add_argument(
+    scan_mode = parser.add_mutually_exclusive_group()
+    scan_mode.add_argument(
         "-sn",
         action="store_true",
-        help="Host discovery mode: omit port tables from scan output.",
+        help="Host discovery mode: query Shodan but omit port tables from output.",
+    )
+    scan_mode.add_argument(
+        "-sL",
+        dest="list_scan",
+        action="store_true",
+        help="List scan: expand and resolve targets locally without contacting Shodan.",
     )
     parser.add_argument(
         "--ips-only",
         action="store_true",
-        help="Print only live IP addresses (one per line) to stdout.",
+        help="Print only IP addresses (one per line) to stdout.",
     )
     parser.add_argument(
         "-oN",
@@ -780,7 +828,7 @@ def build_parser() -> argparse.ArgumentParser:
         "-oI",
         dest="output_ips",
         type=Path,
-        help="Write live IP addresses (one per line) to a file.",
+        help="Write IP addresses (one per line) to a file.",
     )
     parser.add_argument(
         "-v",
@@ -824,12 +872,15 @@ def main(argv: list[str] | None = None) -> int:
     start_dt = datetime.datetime.now(datetime.timezone.utc)
     start_mono = time.monotonic()
 
-    results = collect_results(
-        targets=targets,
-        api_key=args.api_key,
-        threads=args.threads,
-        timeout=args.timeout,
-    )
+    if args.list_scan:
+        results: dict[str, dict[str, Any]] = {}
+    else:
+        results = collect_results(
+            targets=targets,
+            api_key=args.api_key,
+            threads=args.threads,
+            timeout=args.timeout,
+        )
 
     elapsed = time.monotonic() - start_mono
     end_dt = datetime.datetime.now(datetime.timezone.utc)
@@ -844,9 +895,10 @@ def main(argv: list[str] | None = None) -> int:
         start_dt=start_dt,
         elapsed=elapsed,
         no_port_scan=args.sn,
+        list_scan=args.list_scan,
         verbose=args.verbose,
     )
-    ip_list_out = format_ip_list(targets, results)
+    ip_list_out = format_ip_list(targets, results, list_scan=args.list_scan)
 
     if args.ips_only:
         sys.stdout.write(ip_list_out)
@@ -876,6 +928,7 @@ def main(argv: list[str] | None = None) -> int:
             end_dt=end_dt,
             elapsed=elapsed,
             no_port_scan=args.sn,
+            list_scan=args.list_scan,
         )
         write_output(xml_path, xml_out)
 
@@ -889,6 +942,7 @@ def main(argv: list[str] | None = None) -> int:
             end_dt=end_dt,
             elapsed=elapsed,
             no_port_scan=args.sn,
+            list_scan=args.list_scan,
         )
         write_output(gnmap_path, gnmap_out)
 
